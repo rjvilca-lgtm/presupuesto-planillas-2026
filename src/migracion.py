@@ -838,9 +838,92 @@ def referencia_lineas(plantilla_anterior_csv, eq: pd.DataFrame, estructura: pd.D
     """Centro (v2, o v3 si se da la estructura) → líneas 2026 de sus centros v1, de la plantilla del año anterior."""
     lin = (pd.read_csv(plantilla_anterior_csv, dtype=str).drop_duplicates("CENTRO_COSTO")
            .set_index("CENTRO_COSTO")["LINEA"])
+    return referencia_lineas_de(lin, eq, estructura)
+
+
+def referencia_lineas_de(lin: pd.Series, eq: pd.DataFrame, estructura: pd.DataFrame | None = None) -> dict:
+    """Como `referencia_lineas`, con la serie centro v1 → línea 2026."""
     if estructura is not None:
         grupos = estructura.dropna(subset=["CODIGO_V1"]).groupby("CODIGO_V3")["CODIGO_V1"]
     else:
         grupos = eq.groupby("CODIGO_NUEVO")["CODIGO_ANTIGUO"]
     return {n: ", ".join(sorted({str(lin[v]) for v in g if v in lin.index}, key=lambda t: (len(t), t)))
             for n, g in grupos}
+
+
+
+# ---------------------------------------------------------------- Referencias en Azure (para la app en la nube)
+# La app en Streamlit Cloud no tiene los archivos locales y su repositorio es público: la plantilla del año anterior,
+# la estacionalidad y la estructura v3 se guardan en tablas de Azure con un script que se ejecuta una vez (lo genera
+# la app de pronóstico; se guarda como *_privado.sql, que git ignora).
+TABLAS_REF = {
+    "plantilla": ("MIGRACION_PLANTILLA_ANTERIOR_{anio}",
+                  [("CENTRO_COSTO", "varchar(20)"), ("CUENTA_CONTABLE", "varchar(20)"), ("DIMENSION", "int"),
+                   ("LINEA", "varchar(10)"), ("MONTO", "decimal(18,2)")]),
+    "estacionalidad": ("MIGRACION_ESTACIONALIDAD_{anio}",
+                       [("CENTRO_COSTO", "varchar(20)"), ("CUENTA_CONTABLE", "varchar(20)"), ("MES", "int"),
+                        ("PESO", "float")]),
+    "estructura": ("MIGRACION_CENTROS_V3_{anio}",
+                   [("CODIGO_V3", "varchar(20)"), ("DESCRIPCION_V3", "nvarchar(150)"), ("TIPO_V3", "nvarchar(20)"),
+                    ("ACEPTA_V3", "nvarchar(5)"), ("CODIGO_V1", "varchar(20)"), ("DESCRIPCION_V1", "nvarchar(150)"),
+                    ("ACEPTA_V1", "nvarchar(5)")]),
+    "lineas": ("MIGRACION_LINEAS_{anio}", [("CENTRO_COSTO", "varchar(20)"), ("LINEA", "varchar(10)")]),
+}
+
+
+def plantilla_tabla(ruta) -> pd.DataFrame:
+    """Plantilla del año anterior para la tabla de Azure: centro, cuenta, dimensión, línea y monto anual."""
+    t = pd.read_csv(ruta, dtype=str)
+    meses = t.columns[6:]
+    return pd.DataFrame({"CENTRO_COSTO": t["CENTRO_COSTO"].str.strip(), "CUENTA_CONTABLE": t["CUENTA_CONTABLE"].str.strip(),
+                         "DIMENSION": pd.to_numeric(t["DIMENSION"], errors="coerce"),
+                         "LINEA": t["LINEA"].astype("string").str.strip(),
+                         "MONTO": t[meses].apply(pd.to_numeric, errors="coerce").fillna(0).sum(axis=1).round(2)})
+
+
+def anterior_de_tabla(t: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
+    """(plantilla en largo como `plantilla_anterior`, centro v1 → línea 2026) desde la tabla de Azure."""
+    t = t.copy()
+    for c in ("CENTRO_COSTO", "CUENTA_CONTABLE", "LINEA"):
+        t[c] = t[c].astype("string").str.strip()
+    ant = pd.DataFrame({"centro": t["CENTRO_COSTO"], "cuenta": t["CUENTA_CONTABLE"],
+                        "dim": pd.to_numeric(t["DIMENSION"], errors="coerce"),
+                        "monto": pd.to_numeric(t["MONTO"], errors="coerce").fillna(0.0).astype(float)})
+    lin = t.dropna(subset=["LINEA"]).drop_duplicates("CENTRO_COSTO").set_index("CENTRO_COSTO")["LINEA"]
+    return ant, lin
+
+
+def _valor_sql(v, tipo: str) -> str:
+    if v is None or (isinstance(v, float) and v != v) or (not isinstance(v, str) and pd.isna(v)):
+        return "NULL"
+    if tipo.startswith(("int", "decimal", "float")):
+        return str(int(v)) if tipo == "int" else repr(float(v))
+    return ("N'" if tipo.startswith("n") else "'") + str(v).replace("'", "''") + "'"
+
+
+def script_referencias(tablas: dict[str, pd.DataFrame], anio: int, rol: str = "rol_app_planillas") -> str:
+    """Script de Azure SQL que crea (si no existen) y llena las tablas de referencia de la migración, en una
+    transacción, y da permiso de lectura al rol de la app. Las tablas que no vienen en `tablas` no se tocan."""
+    out = [f"/* Referencias para la migración del presupuesto {anio} a Exactus (app Presupuesto {anio} › "
+           "administración › Migración a Exactus).",
+           "   Generado por la app de pronóstico. Contiene datos del presupuesto: NO subir al repositorio",
+           "   (se guarda como *_privado.sql, que git ignora). Ejecutar completo en Azure (Query editor o SSMS). */",
+           "SET XACT_ABORT ON;", "SET NOCOUNT ON;"]
+    for clave, (nombre, cols) in TABLAS_REF.items():
+        tabla = f"dbo.{nombre.format(anio=anio)}"
+        defs = ", ".join(f"{c} {t}{' NOT NULL' if c in ('CENTRO_COSTO', 'CODIGO_V3') else ' NULL'}" for c, t in cols)
+        out += [f"IF OBJECT_ID('{tabla}', 'U') IS NULL", f"    CREATE TABLE {tabla} ({defs});",
+                f"GRANT SELECT ON {tabla} TO {rol};"]
+    out += ["GO", "BEGIN TRANSACTION;"]
+    for clave, t in tablas.items():
+        nombre, cols = TABLAS_REF[clave]
+        tabla = f"dbo.{nombre.format(anio=anio)}"
+        out.append(f"DELETE FROM {tabla};")
+        nombres = [c for c, _ in cols]
+        filas = [f"({', '.join(_valor_sql(r[c], tp) for c, tp in cols)})" for _, r in t[nombres].iterrows()]
+        for i in range(0, len(filas), 900):
+            out.append(f"INSERT INTO {tabla} ({', '.join(nombres)}) VALUES\n" + ",\n".join(filas[i:i + 900]) + ";")
+    out.append("COMMIT;")
+    out.append("SELECT " + ", ".join(f"(SELECT COUNT(*) FROM dbo.{TABLAS_REF[k][0].format(anio=anio)}) AS {k}"
+                                     for k in TABLAS_REF) + ";")
+    return "\n".join(out) + "\n"

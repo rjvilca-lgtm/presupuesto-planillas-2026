@@ -1,25 +1,23 @@
 """Presupuesto · administración › Migración a Exactus.
 
 Arma, desde Streamlit Cloud, el CSV para cargar el presupuesto del año en Exactus (formato de
-«Plantilla_cargappto_sep.csv») y su Excel de control. Misma lógica que la app de pronóstico (local):
-src/migracion.py es copia de su módulo. Lee Azure en el momento (solo lectura); los archivos que en la
-app local salen del disco se suben aquí:
+«Plantilla_cargappto_sep.csv»), su Excel de control y la comprobación de centros v1-v2-v3. Misma lógica que la
+app de pronóstico (local): src/migracion.py es copia de su módulo. Solo lectura en Azure.
 
-- Plantilla del año anterior (obligatoria): de ahí salen la dimensión por centro equivalente y cuenta,
-  y la línea 2026 de referencia.
-- Tabla de líneas (opcional): centro 2027 → LINEA. Sin ella el CSV sale con la LINEA vacía.
-- Estructura de centros v3 (opcional): el libro con la hoja «01-12 Exactus» (v3 ← v1). Con él, los centros
-  v2 de Azure pasan a v3 y sale un libro de comprobación v1-v2-v3.
-- Estacionalidad (opcional): el Excel de control que genera la app de pronóstico (hoja «Estacionalidad»: el
-  ejecutado 2026 10+2 por centro y cuenta). Los montos anuales de Azure se reparten así: pensiones de marzo a
-  diciembre con −1 % por mes; retos y ajustes de planilla y B&S en 12 partes (como el flujo de caja); el resto
-  con la estacionalidad (sin ella, en 12 partes).
-
-Nada se guarda en el servidor: los archivos quedan solo en la sesión.
+Todo sale de Azure; no hay que subir nada:
+- el presupuesto, de la vista dbo.vw_PRESUPUESTO_{año}_DETALLE (en el momento);
+- las referencias, de las tablas dbo.MIGRACION_*_{año}, que carga una vez el script
+  sql/cargar_referencias_migracion_{año}_privado.sql (lo genera la app de pronóstico; tiene datos, por eso
+  no está en el repositorio, que es público):
+  · plantilla del año anterior (obligatoria): dimensión por centro equivalente y cuenta, y línea 2026 de
+    referencia;
+  · estacionalidad (ejecutado 2026 10+2): reparto por mes de los montos anuales que no son pensiones ni retos;
+  · estructura de centros v3 (hoja «01-12 Exactus»): con ella, los centros v2 de Azure pasan a v3;
+  · tabla de líneas (centro → LINEA): sin ella el CSV sale con la LINEA vacía.
+Cualquiera de ellas se puede reemplazar subiendo el archivo (solo para esa sesión; no se guarda).
 """
 from __future__ import annotations
 
-import io
 from datetime import date
 
 import pandas as pd
@@ -28,13 +26,15 @@ import streamlit as st
 from . import migracion as mg
 
 ANIO = 2027
+NOMBRES = {"plantilla": "Plantilla del año anterior", "estacionalidad": "Estacionalidad 2026 10+2",
+           "estructura": "Estructura de centros v3", "lineas": "Tabla de líneas"}
 
 
-def _generar(repo, plantilla: bytes, lineas: pd.DataFrame | None, estac: pd.DataFrame | None,
-             presupuesto: str, tipo: str, estructura: pd.DataFrame | None = None) -> dict:
+def _generar(repo, anterior: pd.DataFrame, lin_2026: pd.Series, lineas: pd.DataFrame | None,
+             estac: pd.DataFrame | None, presupuesto: str, tipo: str,
+             estructura: pd.DataFrame | None = None) -> dict:
     det, dim_bd2, eq = repo.leer_migracion(ANIO)
     det = det[det["MONTO"].abs() > 0.004]
-    anterior = mg.plantilla_anterior(io.BytesIO(plantilla))
     x = mg.asignar_dimension(det, dim_bd2, anterior, eq, mg.DIMENSIONES_BD2)
     x = mg.repartir_meses(mg.signos(x), estac)
     mapa3 = None
@@ -43,7 +43,7 @@ def _generar(repo, plantilla: bytes, lineas: pd.DataFrame | None, estac: pd.Data
         x = mg.a_v3(x, mapa3)
     lin = dict(zip(lineas["CENTRO_COSTO"], lineas["LINEA"])) if lineas is not None else {}
     filas = mg.armar(x, lin, ANIO, presupuesto, tipo)
-    ref = mg.referencia_lineas(io.BytesIO(plantilla), eq, estructura)
+    ref = mg.referencia_lineas_de(lin_2026, eq, estructura)
     sin_linea = sorted(set(filas.loc[filas["LINEA"] == "", "CENTRO_COSTO"]))
     nombre = (f"{date.today():%Y%m%d} Migración {presupuesto}" + (" (centros v3)" if mapa3 is not None else "")
               + (" (líneas pendientes)" if sin_linea else ""))
@@ -60,77 +60,100 @@ def _generar(repo, plantilla: bytes, lineas: pd.DataFrame | None, estac: pd.Data
     }
 
 
+def _referencias_azure(repo) -> tuple[dict, str | None]:
+    try:
+        return repo.leer_referencias_migracion(ANIO), None
+    except Exception as ex:  # noqa: BLE001
+        return {}, f"{type(ex).__name__}: {str(ex)[:200]}"
+
+
 def vista_migracion(repo):
-    st.caption(f"CSV para cargar el Presupuesto {ANIO} en Exactus, con el formato de la plantilla de carga: una "
-               "fila por centro × cuenta × dimensión con los 12 meses. Lee Azure en el momento (todas las "
-               "clasificaciones, centros 2027). Junto al CSV sale un Excel de control con los totales contra "
-               "Azure, las líneas por centro, el origen de cada dimensión y todas las filas. Los archivos que "
-               "subes se usan solo en esta sesión; no se guardan.")
+    st.caption(f"CSV para cargar el Presupuesto {ANIO} en Exactus: una fila por centro × cuenta × dimensión con "
+               "los 12 meses. Lee el presupuesto de Azure en el momento. Junto al CSV salen el Excel de control y "
+               "la comprobación de centros v1-v2-v3.")
     if getattr(repo, "modo", "") != "sql":
         st.info("Necesita la conexión a Azure SQL (en modo demostración no hay presupuesto que migrar).",
                 icon="🧪")
         return
-    st.caption("Reparto por mes de los montos anuales de Azure: pensiones de marzo a diciembre, cada mes 1 % "
-               "menos; retos y ajustes de planilla y B&S en 12 partes iguales (como el flujo de caja); el resto "
-               "con el ejecutado 2026 10+2 (hoja «Estacionalidad»).")
-    st.info("La equivalencia de las dimensiones de BD2 (0X.YY) al código de Exactus está **por confirmar con "
-            "Contabilidad** (hoja «Dimensiones» del control).", icon="ℹ️")
+
+    if st.button("↻ Volver a leer las referencias de Azure", key="mig_releer"):
+        st.session_state.pop("mig_refs", None)
+    if "mig_refs" not in st.session_state or st.session_state.get("mig_refs_err"):
+        st.session_state["mig_refs"], st.session_state["mig_refs_err"] = _referencias_azure(repo)
+    refs, err = st.session_state["mig_refs"], st.session_state["mig_refs_err"]
 
     c1, c2 = st.columns(2)
     presupuesto = c1.text_input("PRESUPUESTO", value=f"PPTO{ANIO}", key="mig_ppto").strip()
     tipo = c2.text_input("TIPO", value="N", max_chars=1, key="mig_tipo").strip()
 
-    plantilla = st.file_uploader("1 · Plantilla del año anterior (CSV de Exactus, p. ej. Plantilla_cargappto_sep.csv)",
-                                 type=["csv"], key="mig_plantilla")
-    up_lin = st.file_uploader("2 · Tabla de líneas (opcional): xlsx o csv con CENTRO_COSTO y LINEA; sirve la hoja "
-                              "«Líneas» del Excel de control ya completada", type=["xlsx", "csv"], key="mig_lineas")
-    up_est = st.file_uploader("3 · Estacionalidad (opcional): el Excel de control que genera la app de pronóstico "
-                              "(hoja «Estacionalidad», ejecutado 2026 10+2)", type=["xlsx", "csv"], key="mig_estac")
-
-    up_est3 = st.file_uploader("4 · Estructura de centros v3 (opcional): libro «Estructura de nueva estructura CeCo "
-                               "propuesta y CeCo vigentes» (hoja «01-12 Exactus»). Con él, el CSV sale con los centros "
-                               "v3 y una comprobación v1-v2-v3; sin él, con los centros v2 de Azure",
-                               type=["xlsx"], key="mig_v3")
-
-    lineas = estac = estructura = None
+    # Reemplazos opcionales (solo en esta sesión)
     ok = True
-    if up_lin is not None:
-        try:
-            lineas = mg.leer_lineas(up_lin)
-            st.success(f"Tabla de líneas: {len(lineas)} centros.", icon="✅")
-        except Exception as ex:  # noqa: BLE001
-            st.error(f"No se pudo leer la tabla de líneas: {ex}", icon="🛑")
-            ok = False
-    else:
-        st.warning("Sin tabla de líneas el CSV sale con la LINEA vacía y Exactus no lo acepta. Puedes generarlo "
-                   "igual, completar la hoja «Líneas» del control y subirla aquí.", icon="⚠️")
-    if up_est is not None:
-        try:
-            estac = mg.leer_estacionalidad(up_est)
-            st.success(f"Estacionalidad: {estac[['CENTRO_COSTO', 'CUENTA_CONTABLE']].drop_duplicates().shape[0]} "
-                       "combinaciones de centro y cuenta.", icon="✅")
-        except Exception as ex:  # noqa: BLE001
-            st.error(f"No se pudo leer la estacionalidad: {ex}", icon="🛑")
-            ok = False
-    else:
-        st.caption("Sin estacionalidad, los montos anuales que no son pensiones ni retos (otros ingresos, "
-                   "financieros) se reparten en 12 partes iguales; en la app de pronóstico, con el ejecutado 2026 10+2.")
+    subidos: dict = {}
+    with st.expander("Reemplazar referencias con archivos (opcional)", expanded="plantilla" not in refs):
+        st.caption("Solo si quieres usar otra versión que la cargada en Azure. Se usan en esta sesión y no se guardan.")
+        up_pl = st.file_uploader("Plantilla del año anterior (CSV de Exactus)", type=["csv"], key="mig_plantilla")
+        up_lin = st.file_uploader("Tabla de líneas (xlsx o csv con CENTRO_COSTO y LINEA; sirve la hoja «Líneas» "
+                                  "del Excel de control ya completada)", type=["xlsx", "csv"], key="mig_lineas")
+        up_est = st.file_uploader("Estacionalidad (Excel de control de la app de pronóstico, hoja «Estacionalidad»)",
+                                  type=["xlsx", "csv"], key="mig_estac")
+        up_v3 = st.file_uploader("Estructura de centros v3 (libro con la hoja «01-12 Exactus»)", type=["xlsx"],
+                                 key="mig_v3")
+        for clave, up, leer in (("plantilla", up_pl, mg.plantilla_tabla), ("lineas", up_lin, mg.leer_lineas),
+                                ("estacionalidad", up_est, mg.leer_estacionalidad),
+                                ("estructura", up_v3, mg.leer_estructura_v3)):
+            if up is None:
+                continue
+            try:
+                subidos[clave] = leer(up)
+            except Exception as ex:  # noqa: BLE001
+                st.error(f"No se pudo leer «{NOMBRES[clave]}»: {ex}", icon="🛑")
+                ok = False
 
-    if up_est3 is not None:
-        try:
-            estructura = mg.leer_estructura_v3(up_est3)
-            st.success(f"Estructura v3: {estructura['CODIGO_V3'].nunique()} centros, "
-                       f"{estructura['CODIGO_V1'].notna().sum()} con equivalencia v1.", icon="✅")
-        except Exception as ex:  # noqa: BLE001
-            st.error(f"No se pudo leer la estructura v3: {ex}", icon="🛑")
-            ok = False
+    usar = refs | subidos
+    filas_estado = []
+    for clave, nombre in NOMBRES.items():
+        if clave in subidos:
+            estado = f"Archivo subido ({len(subidos[clave]):,} filas)"
+        elif clave in refs:
+            estado = f"Azure ({len(refs[clave]):,} filas)"
+        else:
+            estado = "Falta" if clave == "plantilla" else "No cargada"
+        filas_estado.append((nombre, estado))
+    st.dataframe(pd.DataFrame(filas_estado, columns=["Referencia", "Origen"]), hide_index=True,
+                 width="stretch")
+    if err:
+        st.warning(f"No se pudieron leer las referencias de Azure ({err}). Si las tablas ya existen, revisa el "
+                   "permiso de lectura (lo da el mismo script).", icon="⚠️")
+    if "plantilla" not in usar:
+        st.warning("Falta la plantilla del año anterior en Azure: ejecuta "
+                   f"`sql/cargar_referencias_migracion_{ANIO}_privado.sql` (lo genera la app de pronóstico) o sube "
+                   "el archivo arriba.", icon="⚠️")
+    if "lineas" not in usar:
+        st.caption("Sin tabla de líneas el CSV sale con la LINEA vacía (Exactus no lo acepta): completa la hoja "
+                   "«Líneas» del control y súbela, o cárgala en Azure con el script.")
+    if "estacionalidad" not in usar:
+        st.caption("Sin estacionalidad, otros ingresos y financieros anuales se reparten en 12 partes iguales.")
+    if "estructura" not in usar:
+        st.caption("Sin estructura v3, el CSV sale con los centros v2 de Azure.")
 
     if st.button("Generar archivo de migración", type="primary", key="mig_generar",
-                 disabled=plantilla is None or not ok or not presupuesto or not tipo):
+                 disabled="plantilla" not in usar or not ok or not presupuesto or not tipo):
         with st.spinner("Leyendo Azure y armando las filas…"):
             try:
-                st.session_state["mig_res"] = _generar(repo, plantilla.getvalue(), lineas, estac,
-                                                       presupuesto, tipo, estructura)
+                anterior, lin_2026 = mg.anterior_de_tabla(usar["plantilla"])
+                est3 = usar.get("estructura")
+                if est3 is not None:
+                    est3 = est3.apply(lambda s: s.astype("string").str.strip())
+                estac = usar.get("estacionalidad")
+                if estac is not None:
+                    estac = estac.assign(MES=estac["MES"].astype(int), PESO=estac["PESO"].astype(float),
+                                         CENTRO_COSTO=estac["CENTRO_COSTO"].astype(str).str.strip(),
+                                         CUENTA_CONTABLE=estac["CUENTA_CONTABLE"].astype(str).str.strip())
+                lineas = usar.get("lineas")
+                if lineas is not None:
+                    lineas = lineas.astype("string").apply(lambda s: s.str.strip())
+                st.session_state["mig_res"] = _generar(repo, anterior, lin_2026, lineas, estac, presupuesto,
+                                                       tipo, est3)
             except Exception as ex:  # noqa: BLE001
                 st.session_state.pop("mig_res", None)
                 texto = str(ex)
@@ -139,8 +162,6 @@ def vista_migracion(repo):
                              "`sql/permiso_migracion_exactus.sql` en Azure y vuelve a intentar.", icon="🛑")
                 else:
                     st.error(f"No se pudo generar ({type(ex).__name__}): {texto[:300]}", icon="🛑")
-    if plantilla is None:
-        st.caption("Sube la plantilla del año anterior para habilitar el botón.")
 
     r = st.session_state.get("mig_res")
     if r:
@@ -148,14 +169,10 @@ def vista_migracion(repo):
         if r["sin_linea"]:
             st.warning(f"{r['sin_linea']} centros sin LINEA: completa la tabla de líneas y vuelve a generar.",
                        icon="⚠️")
-        if not r["estacionalidad"]:
-            st.caption("Otros ingresos y financieros anuales repartidos en 12 partes iguales (sin estacionalidad).")
         st.caption("Origen de la dimensión (filas): " + " · ".join(f"{k}: {v:,}" for k, v in r["origenes"].items()))
         if r.get("v3"):
             st.caption("Centros en versión 3. Criterio v2 → v3 (centros): "
                        + " · ".join(f"{k}: {v}" for k, v in r["v3"].items()))
-        else:
-            st.caption("Centros en versión 2 (los de Azure).")
         a, b, c3 = st.columns(3)
         a.download_button("⬇️ CSV para Exactus", r["csv"], file_name=f"{r['nombre']}.csv", mime="text/csv",
                           key="mig_csv")

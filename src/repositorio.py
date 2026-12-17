@@ -851,6 +851,29 @@ GROUP BY r.NUMERO_REQUERIMIENTO, r.PARTIDA, r.DIMENSION"""
         eq = eq.astype("string").apply(lambda s: s.str.strip())
         return det, dim, eq
 
+    def leer_referencias_migracion(self, anio: int) -> dict[str, pd.DataFrame]:
+        """Tablas de referencia de la migración a Exactus que existan y tengan filas (las carga el script
+        sql/cargar_referencias_migracion_{anio}_privado.sql que genera la app de pronóstico): plantilla del año
+        anterior, estacionalidad, estructura de centros v3 y tabla de líneas. Solo lectura, sin caché."""
+        from .migracion import TABLAS_REF
+
+        out = {}
+        with self._conn() as conn:
+            cur = conn.cursor()
+            try:
+                for clave, (nombre, cols) in TABLAS_REF.items():
+                    tabla = f"dbo.{nombre.format(anio=int(anio))}"
+                    cur.execute("SELECT OBJECT_ID(%s, 'U')", [tabla])
+                    if cur.fetchone()[0] is None:
+                        continue
+                    cur.execute(f"SELECT {', '.join(c for c, _ in cols)} FROM {tabla}")
+                    t = pd.DataFrame([tuple(f) for f in cur.fetchall()], columns=[c for c, _ in cols])
+                    if not t.empty:
+                        out[clave] = t
+            finally:
+                conn.rollback()
+        return out
+
     def departamentos(self):
         df = self._leer("SELECT CODIGO, DESCRIPCION FROM Departamentos ORDER BY CODIGO")
         return list(df.itertuples(index=False, name=None))
