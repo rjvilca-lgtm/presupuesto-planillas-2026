@@ -792,6 +792,65 @@ class RepositorioSQL:
         return _leer_cacheado(self._server, self._port, self._database,
                               self._user, self._password, sql, params)
 
+    def leer_migracion(self, anio: int) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        """Para el CSV de migración a Exactus (src/exportar_exactus.py). Solo lectura y sin caché, en el
+        momento: (detalle de la vista del presupuesto con la dimensión de la planilla y el número de
+        requerimiento, dimensiones que registró Planeamiento en BD2, equivalencia de centros). Permisos:
+        sql/permiso_migracion_exactus.sql. Mismas consultas que la app de pronóstico (azure_ppto.py)."""
+        anio = int(anio)
+        detalle = f"""
+SELECT FUENTE, CENTRO_COSTO, CENTRO_COSTO_REGISTRADO, DESCRIPCION_CC, CUENTA_CONTABLE, CLASIFICACION, MES,
+       DIM_PLANILLA, REQUERIMIENTO, SUM(MONTO) AS MONTO
+FROM (
+    SELECT FUENTE, CENTRO_COSTO, CENTRO_COSTO_REGISTRADO, DESCRIPCION_CC, CUENTA_CONTABLE, CLASIFICACION, MES,
+           CASE WHEN FUENTE LIKE 'Planilla%' THEN CAST(LTRIM(RTRIM(DETALLE)) AS nvarchar(50)) END AS DIM_PLANILLA,
+           CASE WHEN FUENTE LIKE 'Requerimientos%'
+                THEN CAST(LTRIM(RTRIM(LEFT(REFERENCIA, CHARINDEX(N' · ', REFERENCIA + N' · ') - 1))) AS nvarchar(60))
+           END AS REQUERIMIENTO,
+           CAST(MONTO AS float) AS MONTO
+    FROM dbo.vw_PRESUPUESTO_{anio}_DETALLE
+) v
+GROUP BY FUENTE, CENTRO_COSTO, CENTRO_COSTO_REGISTRADO, DESCRIPCION_CC, CUENTA_CONTABLE, CLASIFICACION, MES,
+         DIM_PLANILLA, REQUERIMIENTO"""
+        bd2 = f"""
+SELECT 'proyecto' AS TIPO, CAST(LTRIM(RTRIM(h.CENTRO_COSTO)) AS nvarchar(100)) AS CLAVE, h.PARTIDA,
+       CAST(h.[DIMENSIÓN] AS nvarchar(20)) AS DIMENSION, SUM(CAST(h.MONTO_SOLES AS float)) AS MONTO
+FROM PLANEAMIENTO.HST_PRESUPUESTO h
+WHERE h.PERIODO = N'{anio}' AND h.FECHA_ACTUALIZACION IS NOT DISTINCT FROM
+      (SELECT MAX(x.FECHA_ACTUALIZACION) FROM PLANEAMIENTO.HST_PRESUPUESTO x WHERE x.PERIODO = N'{anio}')
+GROUP BY h.CENTRO_COSTO, h.PARTIDA, h.[DIMENSIÓN]
+UNION ALL
+SELECT 'requerimiento', CAST(LTRIM(RTRIM(r.NUMERO_REQUERIMIENTO)) AS nvarchar(100)), r.PARTIDA,
+       CAST(r.DIMENSION AS nvarchar(20)), SUM(CAST(r.MONTO_SOLES AS float))
+FROM PLANEAMIENTO.HST_REQUERIMIENTOS r
+WHERE r.PERIODO = N'{anio}' AND r.FECHA_ACTUALIZACION IS NOT DISTINCT FROM
+      (SELECT MAX(x.FECHA_ACTUALIZACION) FROM PLANEAMIENTO.HST_REQUERIMIENTOS x WHERE x.PERIODO = N'{anio}')
+GROUP BY r.NUMERO_REQUERIMIENTO, r.PARTIDA, r.DIMENSION"""
+
+        def tabla(cur, sql):
+            cur.execute(sql)
+            cols = [c[0] for c in cur.description]
+            return pd.DataFrame([tuple(f) for f in cur.fetchall()], columns=cols)
+
+        with self._conn() as conn:
+            cur = conn.cursor()
+            try:
+                det = tabla(cur, detalle)
+                dim = tabla(cur, bd2)
+                eq = tabla(cur, "SELECT CODIGO_ANTIGUO, CODIGO_NUEVO FROM dbo.EQUIVALENCIA_CECOS")
+            finally:
+                conn.rollback()
+        for c in ("FUENTE", "CENTRO_COSTO", "CENTRO_COSTO_REGISTRADO", "DESCRIPCION_CC", "CUENTA_CONTABLE",
+                  "CLASIFICACION", "DIM_PLANILLA", "REQUERIMIENTO"):
+            det[c] = det[c].astype("string").str.strip()
+        det["MES"] = pd.to_numeric(det["MES"], errors="coerce").astype("Int64")
+        det["MONTO"] = det["MONTO"].astype(float)
+        for c in ("TIPO", "CLAVE", "PARTIDA", "DIMENSION"):
+            dim[c] = dim[c].astype("string").str.strip()
+        dim["MONTO"] = dim["MONTO"].astype(float)
+        eq = eq.astype("string").apply(lambda s: s.str.strip())
+        return det, dim, eq
+
     def departamentos(self):
         df = self._leer("SELECT CODIGO, DESCRIPCION FROM Departamentos ORDER BY CODIGO")
         return list(df.itertuples(index=False, name=None))

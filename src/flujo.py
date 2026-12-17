@@ -372,7 +372,7 @@ ROLES_CON_CODIGO = ("DEPARTAMENTO", "INVESTIGACION", "AREA", "PUESTOS")
 
 SECCIONES_ADMIN = ["📊 Seguimiento", "🔒 Plazos y bloqueos", "👥 Usuarios",
                    "🏷 Centros de costo", "🕘 Historial de guardados", "⚙️ Parámetros",
-                   "🧹 Limpiar datos 2027", "⏱ Rendimiento"]
+                   "🧹 Limpiar datos 2027", "📤 Migración a Exactus", "⏱ Rendimiento"]
 
 
 def vista_admin(repo, fl: Flujo, deptos: list[tuple], usuario, rendimiento=None):
@@ -381,6 +381,7 @@ def vista_admin(repo, fl: Flujo, deptos: list[tuple], usuario, rendimiento=None)
     base) la que está abierta. rendimiento: la vista de tiempos de respuesta
     (src/diagnostico.py), que app.py pasa para no importar en círculo."""
     from .cecos import vista_cecos
+    from .exportar_exactus import vista_migracion
     from .seguimiento import vista_historial, vista_seguimiento
     areas = repo.areas()
     secciones = {
@@ -391,6 +392,7 @@ def vista_admin(repo, fl: Flujo, deptos: list[tuple], usuario, rendimiento=None)
         "🕘 Historial de guardados": lambda: vista_historial(repo, deptos, areas),
         "⚙️ Parámetros": lambda: _admin_parametros(repo, usuario),
         "🧹 Limpiar datos 2027": lambda: _admin_limpieza(repo, fl, deptos, usuario, areas),
+        "📤 Migración a Exactus": lambda: vista_migracion(repo),
         "⏱ Rendimiento": rendimiento or (lambda: None),
     }
     tabs = st.tabs(SECCIONES_ADMIN, on_change="rerun", key="nav_admin")
