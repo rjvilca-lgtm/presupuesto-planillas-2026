@@ -1,7 +1,7 @@
 """Presupuesto · administración › Migración a Exactus.
 
 Arma, desde Streamlit Cloud, el CSV para cargar el presupuesto del año en Exactus (formato de
-«Plantilla_cargappto_sep.csv»), su Excel de control y la comprobación de centros v1-v2-v3. Misma lógica que la
+«Plantilla_cargappto_sep.csv»), su Excel de control y la comprobación de centros v2-v3. Misma lógica que la
 app de pronóstico (local): src/migracion.py es copia de su módulo. Solo lectura en Azure.
 
 Todo sale de Azure; no hay que subir nada:
@@ -12,7 +12,8 @@ Todo sale de Azure; no hay que subir nada:
   · plantilla del año anterior (obligatoria): dimensión por centro equivalente y cuenta, y línea 2026 de
     referencia;
   · estacionalidad (ejecutado 2026 10+2): reparto por mes de los montos anuales que no son pensiones ni retos;
-  · estructura de centros v3 (hoja «01-12 Exactus»): con ella, los centros v2 de Azure pasan a v3;
+  · estructura de centros v3 (lista oficial «Nueva estructura centros costo 2026 UCSP»): los centros v2 de Azure
+    pasan a v3 por código y descripción, sin v1 (migracion.mapa_v3_directo);
   · tabla de líneas (centro v3 → LINEA): se sube aquí y se guarda en Azure (dbo.MIGRACION_LINEAS_{año},
     con quién y cuándo; permiso: sql/permiso_lineas_migracion.sql). Sin ella el CSV sale con la LINEA vacía.
 La plantilla, la estacionalidad y la estructura se pueden reemplazar subiendo el archivo (solo para esa sesión).
@@ -40,11 +41,11 @@ def _generar(repo, anterior: pd.DataFrame, lin_2026: pd.Series, lineas: pd.DataF
     x = mg.repartir_meses(mg.signos(x), estac)
     mapa3 = None
     if estructura is not None:   # centros v2 (Azure) → v3 (libro de estructura)
-        mapa3 = mg.mapa_v3(eq, estructura, x[["CENTRO_COSTO", "DESCRIPCION_CC"]])
+        mapa3 = mg.mapa_v3_directo(estructura, x[["CENTRO_COSTO", "DESCRIPCION_CC"]])
         x = mg.a_v3(x, mapa3)
     lin = dict(zip(lineas["CENTRO_COSTO"], lineas["LINEA"])) if lineas is not None else {}
     filas = mg.armar(x, lin, ANIO, presupuesto, tipo)
-    ref = mg.referencia_lineas_de(lin_2026, eq, estructura)
+    ref = mg.referencia_lineas_de(lin_2026, eq, mapa=mapa3) if mapa3 is not None else mg.referencia_lineas_de(lin_2026, eq)
     sin_linea = sorted(set(filas.loc[filas["LINEA"] == "", "CENTRO_COSTO"]))
     nombre = (f"{date.today():%Y%m%d} Migración {presupuesto}" + (" (centros v3)" if mapa3 is not None else "")
               + (" (líneas pendientes)" if sin_linea else ""))
@@ -125,7 +126,7 @@ def _seccion_lineas(repo, usuario, refs: dict):
 def vista_migracion(repo, usuario=None):
     st.caption(f"CSV para cargar el Presupuesto {ANIO} en Exactus: una fila por centro × cuenta × dimensión con "
                "los 12 meses. Lee el presupuesto de Azure en el momento. Junto al CSV salen el Excel de control y "
-               "la comprobación de centros v1-v2-v3.")
+               "la comprobación de centros v2-v3.")
     if getattr(repo, "modo", "") != "sql":
         st.info("Necesita la conexión a Azure SQL (en modo demostración no hay presupuesto que migrar).",
                 icon="🧪")
@@ -149,7 +150,7 @@ def vista_migracion(repo, usuario=None):
         up_pl = st.file_uploader("Plantilla del año anterior (CSV de Exactus)", type=["csv"], key="mig_plantilla")
         up_est = st.file_uploader("Estacionalidad (Excel de control de la app de pronóstico, hoja «Estacionalidad»)",
                                   type=["xlsx", "csv"], key="mig_estac")
-        up_v3 = st.file_uploader("Estructura de centros v3 (libro con la hoja «01-12 Exactus»)", type=["xlsx"],
+        up_v3 = st.file_uploader("Estructura de centros v3 (lista oficial: CODIGO, DESCRIPCION, TIPO, ACEPTA DATOS)", type=["xlsx"],
                                  key="mig_v3")
         for clave, up, leer in (("plantilla", up_pl, mg.plantilla_tabla), ("estacionalidad", up_est, mg.leer_estacionalidad),
                                 ("estructura", up_v3, mg.leer_estructura_v3)):
@@ -231,7 +232,7 @@ def vista_migracion(repo, usuario=None):
                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                           key="mig_ctrl")
         if r.get("comprobacion"):
-            c3.download_button("⬇️ Comprobación v1-v2-v3", r["comprobacion"],
-                               file_name=f"{r['nombre']} (comprobación centros v1-v2-v3).xlsx",
+            c3.download_button("⬇️ Comprobación v2-v3", r["comprobacion"],
+                               file_name=f"{r['nombre']} (comprobación centros v2-v3).xlsx",
                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                key="mig_v3_desc")

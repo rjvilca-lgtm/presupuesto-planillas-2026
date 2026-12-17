@@ -586,12 +586,25 @@ def _texto(s) -> str:
 
 
 def leer_estructura_v3(archivo) -> pd.DataFrame:
-    """Hoja «01-12 Exactus» del libro de estructura: CODIGO_V3, DESCRIPCION_V3, ACEPTA_V3, CODIGO_V1,
-    DESCRIPCION_V1 (una fila por centro v1; los v3 sin v1, con el v1 vacío)."""
+    """Estructura v3: CODIGO_V3, DESCRIPCION_V3, TIPO_V3, ACEPTA_V3, CODIGO_V1, DESCRIPCION_V1, ACEPTA_V1.
+    Acepta la lista oficial («Nueva estructura centros costo 2026 UCSP»: CODIGO, DESCRIPCION, TIPO, ACEPTA DATOS;
+    sin v1) o el libro de estructura con la hoja «01-12 Exactus» (v3 y su v1)."""
     xl = pd.ExcelFile(archivo)
     hoja = HOJA_V3 if HOJA_V3 in xl.sheet_names else next((h for h in xl.sheet_names if "exactus" in h.lower()), None)
     if hoja is None:
-        raise ValueError(f"El libro no tiene la hoja «{HOJA_V3}».")
+        for h in xl.sheet_names:
+            t = pd.read_excel(xl, sheet_name=h, dtype=str)
+            cab = [_texto(c) for c in t.columns]
+            if len(cab) >= 4 and cab[0] == "CODIGO" and cab[1] == "DESCRIPCION" and cab[3].startswith("ACEPTA"):
+                t = t.iloc[:, :4]
+                t.columns = ["CODIGO_V3", "DESCRIPCION_V3", "TIPO_V3", "ACEPTA_V3"]
+                t = t.apply(lambda s: s.astype("string").str.strip())
+                t = t[t["CODIGO_V3"].fillna("").str.fullmatch(r"\d\d(\.\d\d){4}")].reset_index(drop=True)
+                if t.empty:
+                    raise ValueError(f"La hoja «{h}» no trae códigos de centro (formato 01.01.01.01.01).")
+                return t.assign(CODIGO_V1=pd.NA, DESCRIPCION_V1=pd.NA, ACEPTA_V1=pd.NA).astype("string")
+        raise ValueError("El libro no es la lista de centros v3 (columnas CODIGO, DESCRIPCION, TIPO, ACEPTA DATOS) "
+                         f"ni tiene la hoja «{HOJA_V3}».")
     t = pd.read_excel(xl, sheet_name=hoja, header=1, dtype=str).iloc[:, :7]
     if t.shape[1] < 7:
         raise ValueError(f"La hoja «{hoja}» debe tener 7 columnas (v3: código, descripción, tipo, acepta datos; "
@@ -667,6 +680,60 @@ def mapa_v3(eq: pd.DataFrame, estructura: pd.DataFrame, centros_v2: pd.DataFrame
     return pd.DataFrame(filas)
 
 
+# Emparejamiento directo v2 (Azure) → v3 (lista oficial), sin v1 (decisión del usuario, 2026-12-17). Por centro:
+CRITERIOS_DIRECTO = [
+    "Mismo código y descripción",
+    "Misma descripción, otro código",       # el único v3 que acepta datos con esa descripción (el código cambió)
+    "Mismo código, descripción parecida",   # p. ej. FACI → FAI (≥ 85 % de parecido)
+    "Descripción parecida, otro código",
+    "Asignado a mano",                      # MANUAL_V3 (o migracion.v3_manual en el corte)
+    "SIN EQUIVALENCIA (queda el código v2)",
+]
+# Centros v2 sin pareja por código ni descripción (decisión del usuario, 2026-12-17)
+MANUAL_V3 = {"01.04.01.01.01": "01.04.02.01.01"}   # Dir. de Administración y Finanzas → Dir. General de Administración
+
+
+def _parecido(a: str, b: str) -> float:
+    import difflib
+
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def mapa_v3_directo(estructura: pd.DataFrame, centros_v2: pd.DataFrame,
+                    manual: dict[str, str] | None = None) -> pd.DataFrame:
+    """Centro v2 → v3 con la lista oficial, por código y descripción (ver CRITERIOS_DIRECTO). Mismas columnas que
+    `mapa_v3`."""
+    manual = MANUAL_V3 if manual is None else manual
+    info = _info_v3(estructura)
+    acepta = {c for c, a in info["ACEPTA_V3"].items() if _acepta(a)}
+    desc3 = {c: _texto(info.at[c, "DESCRIPCION_V3"]) for c in acepta}
+    por_desc: dict[str, list[str]] = {}
+    for c, dsc in desc3.items():
+        por_desc.setdefault(dsc, []).append(c)
+    filas = []
+    for v2, dsc in centros_v2.drop_duplicates("CENTRO_COSTO")[["CENTRO_COSTO", "DESCRIPCION_CC"]].itertuples(index=False):
+        d = _texto(dsc)
+        if v2 in manual and manual[v2] in acepta:
+            v3, crit = manual[v2], CRITERIOS_DIRECTO[4]
+        elif v2 in acepta and desc3[v2] == d:
+            v3, crit = v2, CRITERIOS_DIRECTO[0]
+        elif len(por_desc.get(d, [])) == 1:
+            v3, crit = por_desc[d][0], CRITERIOS_DIRECTO[1]
+        elif v2 in acepta and _parecido(desc3[v2], d) >= 0.85:
+            v3, crit = v2, CRITERIOS_DIRECTO[2]
+        else:
+            cand = sorted(((_parecido(x, d), x) for x in por_desc if len(por_desc[x]) == 1), reverse=True)[:2]
+            if cand and cand[0][0] >= 0.85 and (len(cand) == 1 or cand[0][0] - cand[1][0] >= 0.05):
+                v3, crit = por_desc[cand[0][1]][0], CRITERIOS_DIRECTO[3]
+            else:
+                v3, crit = None, CRITERIOS_DIRECTO[5]
+        filas.append({"CENTRO_V2": v2, "DESCRIPCION_V2": dsc, "CODIGOS_V1": "",
+                      "CENTRO_V3": v3, "DESCRIPCION_V3": info["DESCRIPCION_V3"].get(v3) if v3 else None,
+                      "ACEPTA_V3": ("Sí" if v3 in acepta else "No") if v3 else None, "CRITERIO": crit,
+                      "OTROS_V3": ""})
+    return pd.DataFrame(filas)
+
+
 def a_v3(d: pd.DataFrame, mapa: pd.DataFrame) -> pd.DataFrame:
     """Cambia CENTRO_COSTO y DESCRIPCION_CC a la versión 3 (los centros sin equivalencia quedan con el código v2)
     y guarda el v2 en CENTRO_V2."""
@@ -703,6 +770,8 @@ def comprobacion_v3(mapa: pd.DataFrame, eq: pd.DataFrame, estructura: pd.DataFra
     az_v3 = repartido.groupby("CENTRO_COSTO")["MONTO"].sum()
     info = _info_v3(estructura)
     d1 = estructura.dropna(subset=["CODIGO_V1"]).set_index("CODIGO_V1")
+    con_v1 = bool(mapa["CODIGOS_V1"].fillna("").ne("").any())
+    normales = {CRITERIOS_V3[0], CRITERIOS_DIRECTO[0]}
     v2_a_v3 = mapa.set_index("CENTRO_V2")["CENTRO_V3"]
     varios_v2 = mapa.dropna(subset=["CENTRO_V3"]).groupby("CENTRO_V3")["CENTRO_V2"].apply(list)
     varios_v2 = varios_v2[varios_v2.map(len) > 1]
@@ -710,13 +779,14 @@ def comprobacion_v3(mapa: pd.DataFrame, eq: pd.DataFrame, estructura: pd.DataFra
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Resumen"
-    ws["A1"] = f"Comprobación de centros de costo v1 → v2 → v3 – migración del presupuesto {anio}"
+    ws["A1"] = (f"Comprobación de centros de costo {'v1 → v2 → v3' if con_v1 else 'v2 → v3'} – migración del "
+                f"presupuesto {anio}")
     ws["A1"].font = Font(bold=True, size=13)
-    ws["A2"] = (f"CSV: {nombre_csv}. v1 = estructura vigente; v2 = la de Azure (EQUIVALENCIA_CECOS); v3 = la del "
-                f"libro de estructura (hoja «{HOJA_V3}»), con la que se carga el presupuesto en Exactus.")
+    ws["A2"] = (f"CSV: {nombre_csv}. v2 = los centros del presupuesto en Azure; v3 = la estructura nueva, con la "
+                "que se carga el presupuesto en Exactus" + (" (v1 = estructura vigente)." if con_v1 else "."))
     r = 4
     cab(ws, r, ["Criterio v2 → v3", "Centros v2", "Monto anual (S/)"])
-    for crit in CRITERIOS_V3:
+    for crit in CRITERIOS_V3 + CRITERIOS_DIRECTO:
         cs = mapa.loc[mapa["CRITERIO"] == crit, "CENTRO_V2"]
         if cs.empty:
             continue
@@ -724,7 +794,7 @@ def comprobacion_v3(mapa: pd.DataFrame, eq: pd.DataFrame, estructura: pd.DataFra
         ws.cell(r, 1, crit)
         ws.cell(r, 2, len(cs))
         ws.cell(r, 3, float(az_v2.reindex(cs).fillna(0).sum())).number_format = NUM
-        if crit != CRITERIOS_V3[0]:
+        if crit not in normales:
             for j in (1, 2, 3):
                 ws.cell(r, j).fill = AV
     r += 2
@@ -742,7 +812,7 @@ def comprobacion_v3(mapa: pd.DataFrame, eq: pd.DataFrame, estructura: pd.DataFra
         ("Centros v3 de destino que no aceptan datos", len(no_acepta), no_acepta.empty),
         ("Centros v2 que se parten en varios v3 (va al indicado)", int(mapa["OTROS_V3"].ne("").sum()), True),
         ("Centros v3 que reciben varios v2 (se suman)", len(varios_v2), True),
-        ("Códigos v3 repetidos en el libro (se toma la fila que acepta datos): " + ", ".join(v3_repetidos(estructura)),
+        ("Códigos v3 repetidos en la estructura (se toma la fila que acepta datos): " + ", ".join(v3_repetidos(estructura)),
          len(v3_repetidos(estructura)), not v3_repetidos(estructura)),
     ]
     for nom, val, bien in controles:
@@ -754,10 +824,15 @@ def comprobacion_v3(mapa: pd.DataFrame, eq: pd.DataFrame, estructura: pd.DataFra
         e = ws.cell(r, 3, "Sí" if bien else "Revisar")
         e.fill = OK if bien else AV
     r += 2
-    for t in ["Regla: cada centro v2 va al v3 de sus centros v1 (EQUIVALENCIA_CECOS de Azure + hoja del libro). Si "
-              "sus v1 van a varios v3, al de su mismo código (los otros v3 ya tienen su propio centro v2) o, si no, "
-              "al que recibe más v1. Los centros creados en v2 (sin v1) van a su mismo código en v3 o, si no existe, "
-              "al único v3 con su descripción.",
+    regla = ("Regla: cada centro v2 va al v3 de sus centros v1 (EQUIVALENCIA_CECOS de Azure + hoja del libro). Si "
+             "sus v1 van a varios v3, al de su mismo código (los otros v3 ya tienen su propio centro v2) o, si no, "
+             "al que recibe más v1. Los centros creados en v2 (sin v1) van a su mismo código en v3 o, si no existe, "
+             "al único v3 con su descripción." if con_v1 else
+             "Regla (sin v1): cada centro v2 va al v3 que acepta datos con su mismo código y descripción; si el código "
+             "cambió o se usa para otro centro, al único v3 con su descripción; si solo cambia algo del nombre "
+             "(p. ej. FACI → FAI), al de su mismo código; los que no tienen pareja, asignados a mano "
+             f"({', '.join(f'{k} → {v}' for k, v in MANUAL_V3.items())}).")
+    for t in [regla,
               "Los montos son los del CSV (financieros en positivo); el total no cambia con la versión."]:
         ws.cell(r, 1, f"• {t}")
         r += 1
@@ -767,6 +842,8 @@ def comprobacion_v3(mapa: pd.DataFrame, eq: pd.DataFrame, estructura: pd.DataFra
     w2 = wb.create_sheet("Centros v2→v3")
     cols = ["Centro v2", "Descripción v2", "Centros v1", "Descripción v1", "Centro v3", "Descripción v3",
             "v3 acepta datos", "Criterio", "Otros v3 de sus v1", "Monto anual (S/)"]
+    if not con_v1:
+        cols[2], cols[3], cols[8] = "—", "—", "—"
     cab(w2, 1, cols)
     for k, x in enumerate(mapa.sort_values("CENTRO_V2").itertuples(index=False), 2):
         v1s = [v for v in str(x.CODIGOS_V1 or "").split(", ") if v]
@@ -775,7 +852,7 @@ def comprobacion_v3(mapa: pd.DataFrame, eq: pd.DataFrame, estructura: pd.DataFra
         for j, v in enumerate(vals, 1):
             w2.cell(k, j, v)
         w2.cell(k, 10).number_format = NUM
-        if x.CRITERIO != CRITERIOS_V3[0] or x.ACEPTA_V3 != "Sí":
+        if x.CRITERIO not in normales or x.ACEPTA_V3 != "Sí":
             for j in range(1, 11):
                 w2.cell(k, j).fill = AV
     for c_, w in zip("ABCDEFGHIJ", (16, 40, 32, 50, 16, 40, 10, 40, 30, 16)):
@@ -783,29 +860,30 @@ def comprobacion_v3(mapa: pd.DataFrame, eq: pd.DataFrame, estructura: pd.DataFra
     w2.freeze_panes = "B2"
     w2.auto_filter.ref = f"A1:J{len(mapa) + 1}"
 
-    w3 = wb.create_sheet("v1→v2→v3")
-    cab(w3, 1, ["Centro v1", "Descripción v1", "Centro v2 (Azure)", "Centro v3 del libro", "Descripción v3",
-                "Centro v3 aplicado (vía v2)", "¿Coincide?", "En el presupuesto"])
-    en_ppto = set(mapa["CENTRO_V2"])
-    k = 1
-    for v1, v2 in eq.sort_values("CODIGO_ANTIGUO")[["CODIGO_ANTIGUO", "CODIGO_NUEVO"]].itertuples(index=False):
-        k += 1
-        libro = d1["CODIGO_V3"].get(v1)
-        aplicado = v2_a_v3.get(v2) if v2 in en_ppto else None
-        coincide = "—" if v2 not in en_ppto else ("Sí" if libro == aplicado else "No")
-        vals = [v1, d1["DESCRIPCION_V1"].get(v1), v2, libro, info["DESCRIPCION_V3"].get(libro) if libro else None,
-                aplicado, coincide, "Sí" if v2 in en_ppto else "No"]
-        for j, v in enumerate(vals, 1):
-            w3.cell(k, j, v)
-        if coincide == "No":
-            for j in range(1, 9):
-                w3.cell(k, j).fill = AV
-    w3.cell(k + 2, 1, "«No» = el v1 va en el libro a otro v3 que el que recibe su centro v2 (centros v2 que se parten): "
-                      "su presupuesto ya está en un solo centro v2 y no se puede separar por v1.").font = Font(italic=True)
-    for c_, w in zip("ABCDEFGH", (16, 44, 16, 16, 44, 18, 10, 12)):
-        w3.column_dimensions[c_].width = w
-    w3.freeze_panes = "B2"
-    w3.auto_filter.ref = f"A1:H{k}"
+    if con_v1:   # sin v1 (emparejamiento directo) no hay hoja v1→v2→v3
+        w3 = wb.create_sheet("v1→v2→v3")
+        cab(w3, 1, ["Centro v1", "Descripción v1", "Centro v2 (Azure)", "Centro v3 del libro", "Descripción v3",
+                    "Centro v3 aplicado (vía v2)", "¿Coincide?", "En el presupuesto"])
+        en_ppto = set(mapa["CENTRO_V2"])
+        k = 1
+        for v1, v2 in eq.sort_values("CODIGO_ANTIGUO")[["CODIGO_ANTIGUO", "CODIGO_NUEVO"]].itertuples(index=False):
+            k += 1
+            libro = d1["CODIGO_V3"].get(v1)
+            aplicado = v2_a_v3.get(v2) if v2 in en_ppto else None
+            coincide = "—" if v2 not in en_ppto else ("Sí" if libro == aplicado else "No")
+            vals = [v1, d1["DESCRIPCION_V1"].get(v1), v2, libro, info["DESCRIPCION_V3"].get(libro) if libro else None,
+                    aplicado, coincide, "Sí" if v2 in en_ppto else "No"]
+            for j, v in enumerate(vals, 1):
+                w3.cell(k, j, v)
+            if coincide == "No":
+                for j in range(1, 9):
+                    w3.cell(k, j).fill = AV
+        w3.cell(k + 2, 1, "«No» = el v1 va en el libro a otro v3 que el que recibe su centro v2 (centros v2 que se parten): "
+                          "su presupuesto ya está en un solo centro v2 y no se puede separar por v1.").font = Font(italic=True)
+        for c_, w in zip("ABCDEFGH", (16, 44, 16, 16, 44, 18, 10, 12)):
+            w3.column_dimensions[c_].width = w
+        w3.freeze_panes = "B2"
+        w3.auto_filter.ref = f"A1:H{k}"
 
     w4 = wb.create_sheet("Totales v3")
     cab(w4, 1, ["Centro v3", "Descripción v3", "Centros v2 que suma", "Azure repartido (S/)", "CSV (S/)",
@@ -841,8 +919,16 @@ def referencia_lineas(plantilla_anterior_csv, eq: pd.DataFrame, estructura: pd.D
     return referencia_lineas_de(lin, eq, estructura)
 
 
-def referencia_lineas_de(lin: pd.Series, eq: pd.DataFrame, estructura: pd.DataFrame | None = None) -> dict:
-    """Como `referencia_lineas`, con la serie centro v1 → línea 2026."""
+def referencia_lineas_de(lin: pd.Series, eq: pd.DataFrame, estructura: pd.DataFrame | None = None,
+                         mapa: pd.DataFrame | None = None) -> dict:
+    """Como `referencia_lineas`, con la serie centro v1 → línea 2026. Con `mapa` (emparejamiento directo v2 → v3,
+    sin v1 en la estructura), el v3 junta las líneas 2026 de sus centros v2."""
+    if mapa is not None:
+        por_v2 = referencia_lineas_de(lin, eq)
+        out: dict[str, set] = {}
+        for v2, v3 in mapa[["CENTRO_V2", "CENTRO_V3"]].itertuples(index=False):
+            out.setdefault(v3 or v2, set()).update(x for x in por_v2.get(v2, "").split(", ") if x)
+        return {k: ", ".join(sorted(v, key=lambda t: (len(t), t))) for k, v in out.items()}
     if estructura is not None:
         grupos = estructura.dropna(subset=["CODIGO_V1"]).groupby("CODIGO_V3")["CODIGO_V1"]
     else:
