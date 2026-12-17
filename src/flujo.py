@@ -392,7 +392,7 @@ def vista_admin(repo, fl: Flujo, deptos: list[tuple], usuario, rendimiento=None)
         "🕘 Historial de guardados": lambda: vista_historial(repo, deptos, areas),
         "⚙️ Parámetros": lambda: _admin_parametros(repo, usuario),
         "🧹 Limpiar datos 2027": lambda: _admin_limpieza(repo, fl, deptos, usuario, areas),
-        "📤 Migración a Exactus": lambda: vista_migracion(repo),
+        "📤 Migración a Exactus": lambda: vista_migracion(repo, usuario),
         "⏱ Rendimiento": rendimiento or (lambda: None),
     }
     tabs = st.tabs(SECCIONES_ADMIN, on_change="rerun", key="nav_admin")

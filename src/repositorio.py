@@ -874,6 +874,36 @@ GROUP BY r.NUMERO_REQUERIMIENTO, r.PARTIDA, r.DIMENSION"""
                 conn.rollback()
         return out
 
+    def info_lineas_migracion(self, anio: int) -> dict | None:
+        """Estado de la tabla de líneas de la migración: centros, quién y cuándo la guardó (None si no existe)."""
+        tabla = f"dbo.MIGRACION_LINEAS_{int(anio)}"
+        with self._conn() as conn:
+            cur = conn.cursor()
+            try:
+                cur.execute("SELECT OBJECT_ID(%s, 'U'), COL_LENGTH(%s, 'EMAIL')", [tabla, tabla])
+                existe, con_auditoria = cur.fetchone()
+                if existe is None:
+                    return None
+                extra = ", MAX(EMAIL), MAX(ACTUALIZADO)" if con_auditoria else ", NULL, NULL"
+                cur.execute(f"SELECT COUNT(*){extra} FROM {tabla}")
+                n, email, fecha = cur.fetchone()
+            finally:
+                conn.rollback()
+        return {"centros": n, "email": email, "fecha": fecha, "auditoria": bool(con_auditoria)}
+
+    def guardar_lineas_migracion(self, anio: int, lineas: pd.DataFrame, email: str) -> int:
+        """Reemplaza la tabla de líneas (centro v3 → LINEA de Exactus) en una transacción. Permiso:
+        sql/permiso_lineas_migracion.sql."""
+        tabla = f"dbo.MIGRACION_LINEAS_{int(anio)}"
+        ahora = _hora_lima()
+        filas = [(str(c), str(l), email, ahora) for c, l in zip(lineas["CENTRO_COSTO"], lineas["LINEA"])]
+
+        def trabajo(cur):
+            cur.execute(f"DELETE FROM {tabla}")
+            insertar_por_lotes(cur, tabla, ["CENTRO_COSTO", "LINEA", "EMAIL", "ACTUALIZADO"], filas)
+        self._transaccion(self._conn(), trabajo)
+        return len(filas)
+
     def departamentos(self):
         df = self._leer("SELECT CODIGO, DESCRIPCION FROM Departamentos ORDER BY CODIGO")
         return list(df.itertuples(index=False, name=None))

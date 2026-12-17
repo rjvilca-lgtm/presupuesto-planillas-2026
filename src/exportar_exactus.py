@@ -13,8 +13,9 @@ Todo sale de Azure; no hay que subir nada:
     referencia;
   · estacionalidad (ejecutado 2026 10+2): reparto por mes de los montos anuales que no son pensiones ni retos;
   · estructura de centros v3 (hoja «01-12 Exactus»): con ella, los centros v2 de Azure pasan a v3;
-  · tabla de líneas (centro → LINEA): sin ella el CSV sale con la LINEA vacía.
-Cualquiera de ellas se puede reemplazar subiendo el archivo (solo para esa sesión; no se guarda).
+  · tabla de líneas (centro v3 → LINEA): se sube aquí y se guarda en Azure (dbo.MIGRACION_LINEAS_{año},
+    con quién y cuándo; permiso: sql/permiso_lineas_migracion.sql). Sin ella el CSV sale con la LINEA vacía.
+La plantilla, la estacionalidad y la estructura se pueden reemplazar subiendo el archivo (solo para esa sesión).
 """
 from __future__ import annotations
 
@@ -67,7 +68,61 @@ def _referencias_azure(repo) -> tuple[dict, str | None]:
         return {}, f"{type(ex).__name__}: {str(ex)[:200]}"
 
 
-def vista_migracion(repo):
+def _seccion_lineas(repo, usuario, refs: dict):
+    """Tabla de líneas guardada en Azure: estado, subir y guardar (reemplaza la anterior)."""
+    st.markdown("**Tabla de líneas (centro v3 → LINEA de Exactus)**")
+    msg = st.session_state.pop("mig_lineas_msg", None)
+    if msg:
+        (st.success if msg[0] else st.error)(msg[1], icon="✅" if msg[0] else "🛑")
+    try:
+        info = repo.info_lineas_migracion(ANIO)
+    except Exception as ex:  # noqa: BLE001
+        info, _ = None, st.caption(f"No se pudo leer el estado de la tabla ({type(ex).__name__}).")
+    if info is None:
+        st.caption(f"La tabla dbo.MIGRACION_LINEAS_{ANIO} no existe: ejecuta el script de referencias.")
+        return
+    if info["centros"]:
+        quien = f" · guardada por {info['email']} el {info['fecha']:%d/%m/%Y %H:%M}" if info.get("fecha") else ""
+        st.caption(f"En Azure: {info['centros']} centros con línea{quien}.")
+    else:
+        st.caption("En Azure todavía no hay líneas: el CSV sale con la LINEA vacía.")
+    up = st.file_uploader("Subir tabla de líneas para guardarla en Azure (xlsx o csv con CENTRO_COSTO y LINEA; "
+                          "sirve la hoja «Líneas» del Excel de control ya completada). Reemplaza la anterior.",
+                          type=["xlsx", "csv"], key="mig_lineas_az")
+    if up is None:
+        return
+    try:
+        t = mg.leer_lineas(up)
+    except Exception as ex:  # noqa: BLE001
+        st.error(f"No se pudo leer la tabla de líneas: {ex}", icon="🛑")
+        return
+    est = refs.get("estructura")
+    if est is not None:
+        v3 = set(est.loc[est["ACEPTA_V3"].map(mg._acepta), "CODIGO_V3"].astype(str).str.strip())
+        fuera = sorted(set(t["CENTRO_COSTO"]) - v3)
+        if fuera:
+            st.warning(f"{len(fuera)} centros no son centros v3 que aceptan datos (¿códigos v1 o v2?): "
+                       f"{', '.join(fuera[:8])}{'…' if len(fuera) > 8 else ''}", icon="⚠️")
+    st.caption(f"Tabla leída: {len(t)} centros, una línea por centro y sin repetir.")
+    if not getattr(usuario, "email", None):
+        st.caption("Inicia sesión para guardar.")
+        return
+    if st.button(f"Guardar {len(t)} líneas en Azure", key="mig_lineas_guardar"):
+        try:
+            n = repo.guardar_lineas_migracion(ANIO, t, usuario.email)
+            st.session_state["mig_lineas_msg"] = (True, f"Guardadas {n} líneas en Azure. Vuelve a generar el archivo.")
+        except Exception as ex:  # noqa: BLE001
+            texto = str(ex).lower()
+            falta = "permission" in texto or "denied" in texto or "invalid column" in texto
+            st.session_state["mig_lineas_msg"] = (False, "La app no puede guardar la tabla de líneas: ejecuta "
+                                                  "`sql/permiso_lineas_migracion.sql` en Azure." if falta else
+                                                  f"No se pudo guardar ({type(ex).__name__}): {str(ex)[:200]}")
+        st.session_state.pop("mig_refs", None)
+        st.session_state.pop("mig_res", None)
+        st.rerun()
+
+
+def vista_migracion(repo, usuario=None):
     st.caption(f"CSV para cargar el Presupuesto {ANIO} en Exactus: una fila por centro × cuenta × dimensión con "
                "los 12 meses. Lee el presupuesto de Azure en el momento. Junto al CSV salen el Excel de control y "
                "la comprobación de centros v1-v2-v3.")
@@ -92,14 +147,11 @@ def vista_migracion(repo):
     with st.expander("Reemplazar referencias con archivos (opcional)", expanded="plantilla" not in refs):
         st.caption("Solo si quieres usar otra versión que la cargada en Azure. Se usan en esta sesión y no se guardan.")
         up_pl = st.file_uploader("Plantilla del año anterior (CSV de Exactus)", type=["csv"], key="mig_plantilla")
-        up_lin = st.file_uploader("Tabla de líneas (xlsx o csv con CENTRO_COSTO y LINEA; sirve la hoja «Líneas» "
-                                  "del Excel de control ya completada)", type=["xlsx", "csv"], key="mig_lineas")
         up_est = st.file_uploader("Estacionalidad (Excel de control de la app de pronóstico, hoja «Estacionalidad»)",
                                   type=["xlsx", "csv"], key="mig_estac")
         up_v3 = st.file_uploader("Estructura de centros v3 (libro con la hoja «01-12 Exactus»)", type=["xlsx"],
                                  key="mig_v3")
-        for clave, up, leer in (("plantilla", up_pl, mg.plantilla_tabla), ("lineas", up_lin, mg.leer_lineas),
-                                ("estacionalidad", up_est, mg.leer_estacionalidad),
+        for clave, up, leer in (("plantilla", up_pl, mg.plantilla_tabla), ("estacionalidad", up_est, mg.leer_estacionalidad),
                                 ("estructura", up_v3, mg.leer_estructura_v3)):
             if up is None:
                 continue
@@ -128,13 +180,12 @@ def vista_migracion(repo):
         st.warning("Falta la plantilla del año anterior en Azure: ejecuta "
                    f"`sql/cargar_referencias_migracion_{ANIO}_privado.sql` (lo genera la app de pronóstico) o sube "
                    "el archivo arriba.", icon="⚠️")
-    if "lineas" not in usar:
-        st.caption("Sin tabla de líneas el CSV sale con la LINEA vacía (Exactus no lo acepta): completa la hoja "
-                   "«Líneas» del control y súbela, o cárgala en Azure con el script.")
     if "estacionalidad" not in usar:
         st.caption("Sin estacionalidad, otros ingresos y financieros anuales se reparten en 12 partes iguales.")
     if "estructura" not in usar:
         st.caption("Sin estructura v3, el CSV sale con los centros v2 de Azure.")
+
+    _seccion_lineas(repo, usuario, refs)
 
     if st.button("Generar archivo de migración", type="primary", key="mig_generar",
                  disabled="plantilla" not in usar or not ok or not presupuesto or not tipo):
